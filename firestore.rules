@@ -1,0 +1,111 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function myDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function hasProfile() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    function isActiveAdmin() {
+      return hasProfile() && myDoc().role == 'admin' && myDoc().status == 'active';
+    }
+    function isActiveUser() {
+      return hasProfile() && myDoc().status == 'active';
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // ---------- users / roles ----------
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isActiveAdmin();
+
+      // Self-provision on first sign-in. Role/status are forced:
+      // athletes become active immediately; admins start 'pending'
+      // and must be approved by an existing active admin.
+      allow create: if isOwner(uid)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.role in ['athlete', 'admin']
+        && (
+             (request.resource.data.role == 'athlete' && request.resource.data.status == 'active') ||
+             (request.resource.data.role == 'admin'  && request.resource.data.status == 'pending')
+           )
+        && request.resource.data.createdAt == request.time;
+
+      // Self may edit profile fields only — never role/status/email.
+      // Active admins may change role/status (approve, suspend, promote).
+      allow update: if
+        ( isOwner(uid)
+          && request.resource.data.role   == resource.data.role
+          && request.resource.data.status == resource.data.status
+          && request.resource.data.email  == resource.data.email )
+        || isActiveAdmin();
+
+      allow delete: if isActiveAdmin();
+    }
+
+    // ---------- per-athlete private data (individual view only) ----------
+    match /checkins/{uid}/entries/{doc} {
+      allow read:   if isOwner(uid) || isActiveAdmin();
+      allow create, update, delete: if isOwner(uid) && isActiveUser();
+    }
+    match /journals/{uid}/entries/{doc} {
+      // journals are personal; admins cannot read private reflections
+      allow read, create, update, delete: if isOwner(uid) && isActiveUser();
+    }
+    match /gameScores/{uid}/scores/{doc} {
+      allow read:   if isOwner(uid) || isActiveAdmin();
+      allow create: if isOwner(uid) && isActiveUser();
+      allow update, delete: if false; // scores are immutable once recorded
+    }
+    match /openWhenOpens/{uid}/opens/{doc} {
+      allow read:   if isOwner(uid) || isActiveAdmin();
+      allow create: if isOwner(uid) && isActiveUser();
+      allow update, delete: if false;
+    }
+
+    // ---------- clinical / consultation notes (admin only) ----------
+    match /sessions/{uid}/notes/{doc} {
+      allow read, write: if isActiveAdmin();
+    }
+
+    // ---------- shared, admin-managed content ----------
+    match /openWhen/{doc} {
+      allow read:  if isActiveUser();
+      allow write: if isActiveAdmin();
+    }
+    match /config/{doc} {
+      allow read:  if isSignedIn();
+      allow write: if isActiveAdmin();
+    }
+
+    // ---------- psychology officers (admin-managed directory) ----------
+    match /officers/{doc} {
+      allow read:  if isActiveUser();
+      allow write: if isActiveAdmin();
+    }
+
+    // ---------- session bookings (athlete requests; admins manage) ----------
+    match /bookings/{doc} {
+      allow read:   if isActiveAdmin()
+                    || (isSignedIn() && resource.data.athleteUid == request.auth.uid);
+      allow create: if isActiveUser()
+                    && request.resource.data.athleteUid == request.auth.uid
+                    && request.resource.data.status == 'requested';
+      allow update: if isActiveAdmin();
+      allow delete: if isActiveAdmin();
+    }
+
+    // ---------- default deny ----------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
